@@ -81,6 +81,22 @@ Search for a city by name; add a country, state or Brazilian UF to disambiguate:
 
 In production set a `SECRET_KEY` environment variable and run `gunicorn wsgi:app` (see `Dockerfile`).
 
+### JSON API (widgets and apps)
+`GET /api/weather` returns the same data as the page, as JSON, with texts already translated:
+
+```bash
+curl "https://bulb-app.onrender.com/api/weather?city=Caxias+do+Sul,+RS&lang=pt"
+curl "https://bulb-app.onrender.com/api/weather?city=Caxias+do+Sul&lat=-29.17&lon=-51.18&state=RS&cc=BR"
+```
+
+- Place: `city` (same search as the site) or `lat` + `lon` (with `city` as the display name, `state` and `cc` optional).
+- Language: `lang=pt|en|es`. Temperatures in °C, wind in km/h.
+- Fields: `place`, `current` (temperature, humidity, wet bulb and its level `normal|alert|danger|extreme`),
+  `risk` (level `none|attention|life|extreme`, 3-hour window, lines), `alerts` (INMET, Brazil only), `daily` (7 days).
+- `risk_complete` is always `false`: gusts and tornado data are fetched by the browser only (SPEC.md C-1), so the
+  level here can be milder than the one the page shows.
+- Errors: `400 missing_city`, `404 city_not_found`, `503 weather_unavailable`, as `{"error": "..."}`.
+
 ### Tests and maintenance
 ```bash
 pytest                                        # unit tests
