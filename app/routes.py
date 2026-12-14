@@ -1,3 +1,4 @@
+import datetime
 import logging
 
 from flask import Blueprint, current_app, jsonify, redirect, render_template, request, send_from_directory, session, url_for
@@ -40,6 +41,13 @@ def index():
         return render_template("index.html", query=query,
                                error=_("Weather service unavailable. Please try again later.")), 503
 
+    alerts = _attach_alerts_and_risk(city, weather)
+    client = risk_window.client_data(city, weather)
+    return render_template("index.html", query=query, city=city, weather=weather, alerts=alerts, client=client)
+
+
+def _attach_alerts_and_risk(city, weather):
+    """Junta os avisos do INMET (só no Brasil) e o risco à vida da janela de 3 horas ao `weather`."""
     alerts = None
     if city["country_code"] == "BR":
         alerts = inmet.get_alerts_for_city(city["name"], city["state"], city["latitude"], city["longitude"])
@@ -53,9 +61,91 @@ def index():
     # Nível de risco à vida nas próximas 3 horas (SPEC.md seção 4)
     weather["risk"] = risk_window.assess(weather, city["latitude"], city["longitude"],
                                          alerts["alerts"] if alerts else ())
+    return alerts
 
-    client = risk_window.client_data(city, weather)
-    return render_template("index.html", query=query, city=city, weather=weather, alerts=alerts, client=client)
+
+def _json_error(code, status):
+    response = jsonify({"error": code})
+    response.status_code = status
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+@bp.route("/api/weather")
+def api_weather():
+    """
+    Previsão em JSON para widgets e apps (o site, em HTML, continua em "/").
+
+    Lugar: `city=Cidade, UF` (busca pelo servidor) ou `lat` e `lon` (com `city` como nome, `state` e `cc` opcionais).
+    Idioma: `lang=pt|en|es`. Textos já vêm traduzidos; temperaturas em °C, vento em km/h.
+    O nível de risco é o do servidor: as rajadas e o tornado só entram no navegador (SPEC.md C-1).
+    """
+    query = (request.args.get("city") or "").strip()
+    has_coordinates = request.args.get("lat") and request.args.get("lon")
+    if not query and not has_coordinates:
+        return _json_error("missing_city", 400)
+
+    try:
+        if has_coordinates:
+            city = geocoding.place_from_coordinates(
+                request.args["lat"], request.args["lon"], query,
+                request.args.get("state", ""), request.args.get("cc", ""))
+        else:
+            city = geocoding.find_city(query, get_locale())
+        weather = forecast.get_weather(city["latitude"], city["longitude"], city["timezone"])
+    except (geocoding.CityNotFound, ValueError):
+        return _json_error("city_not_found", 404)
+    except ServiceError:
+        log.exception("Falha ao obter dados meteorológicos (API)")
+        return _json_error("weather_unavailable", 503)
+
+    alerts = _attach_alerts_and_risk(city, weather)
+    response = jsonify(_weather_payload(city, weather, alerts))
+    response.headers["Cache-Control"] = "public, max-age=300"
+    return response
+
+
+def _weather_payload(city, weather, alerts):
+    """Dicionário só com tipos JSON simples (textos traduzidos já em str, datas em ISO)."""
+    current = weather["current"]
+    risk = weather.get("risk")
+    return {
+        "generated_at": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
+        "place": {key: city.get(key) for key in ("name", "state", "country_code", "latitude", "longitude", "timezone")},
+        "current": {
+            "time": current["time"],
+            "temperature": current["temperature"],
+            "apparent_temperature": current["apparent_temperature"],
+            "humidity": current["humidity"],
+            "wind_kmh": current["wind_kmh"],
+            "condition": str(current["condition"]),
+            "icon": current["icon"],
+            "wet_bulb": current["wet_bulb"],
+            "wet_bulb_level": current["wet_bulb_risk"]["key"],
+            "wet_bulb_message": str(current["wet_bulb_risk"]["message"]),
+        },
+        "risk": {
+            "level": risk["level"],
+            "window": list(risk["window"]),
+            "lines": [str(line) for line in risk["lines"]],
+            "recommendation": str(risk["recommendation"]) if risk["recommendation"] else None,
+        } if risk else None,
+        "risk_complete": False,  # sem rajadas e tornado, que só o navegador consulta (SPEC.md C-1)
+        "alerts": [{"event": a["event"], "severity": a["severity"], "start": a["start"], "end": a["end"]}
+                   for a in (alerts["alerts"] if alerts else [])],
+        "daily": [{
+            "date": day["date"].isoformat(),
+            "condition": str(day["condition"]),
+            "icon": day["icon"],
+            "temp_min": day["temp_min"],
+            "temp_max": day["temp_max"],
+            "humidity_mean": day["humidity_mean"],
+            "precipitation": day["precipitation"],
+            "wind_max_kmh": day["wind_max_kmh"],
+            "wet_bulb_max": day["wet_bulb_max"],
+            "wet_bulb_level": day["wet_bulb_risk"]["key"],
+        } for day in weather["daily"]],
+    }
 
 
 @bp.route("/healthz")
